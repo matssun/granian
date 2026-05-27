@@ -1,0 +1,103 @@
+# Granian ASGI server — our fork's feat/asgi-tls-extension (v2.7.5 base),
+# which exposes scope["extensions"]["tls"]["client_cert_chain"] so ATPA can read
+# the verified mTLS peer identity from the ASGI scope.
+#
+# Built hermetically via rules_rust, mirroring //third_party/pyreqwest: compile
+# the pyo3 cdylib `_granian` as a shared library, rename it to the extension
+# filename the Python package imports (granian/_granian.so), and wrap as a
+# py_library. Crates come from the isolated @crates_granian universe (see
+# MODULE.bazel) — granian's exact pins conflict with pyreqwest's in @crates.
+#
+# Allocator features (jemalloc/mimalloc) are intentionally left off.
+
+load("@rules_rust//rust:defs.bzl", "rust_shared_library")
+load("@rules_python//python:defs.bzl", "py_library", "py_test")
+
+package(default_visibility = ["//visibility:public"])
+
+_GRANIAN_CRATES = [
+    "@crates_granian//:anyhow",
+    "@crates_granian//:bytes",
+    "@crates_granian//:ciborium",
+    "@crates_granian//:crossbeam-channel",
+    "@crates_granian//:encoding_rs",
+    "@crates_granian//:futures",
+    "@crates_granian//:futures-util",
+    "@crates_granian//:http-body-util",
+    "@crates_granian//:hyper",
+    "@crates_granian//:hyper-util",
+    "@crates_granian//:interprocess",
+    "@crates_granian//:itertools",
+    "@crates_granian//:log",
+    "@crates_granian//:mime_guess",
+    "@crates_granian//:pem",
+    "@crates_granian//:percent-encoding",
+    "@crates_granian//:pin-project-lite",
+    "@crates_granian//:pkcs8",
+    "@crates_granian//:pyo3",
+    "@crates_granian//:pyo3-log",
+    "@crates_granian//:rustls-pemfile",
+    "@crates_granian//:serde",
+    "@crates_granian//:socket2",
+    "@crates_granian//:sysinfo",
+    "@crates_granian//:tls-listener",
+    "@crates_granian//:tokio",
+    "@crates_granian//:tokio-stream",
+    "@crates_granian//:tokio-tungstenite",
+    "@crates_granian//:tokio-util",
+]
+
+# build.rs calls pyo3_build_config::use_pyo3_cfgs() to re-export the interpreter
+# version cfgs (Py_3_x) to granian's own crate. The pyo3 dependency runs its own
+# build script regardless; this is only needed if granian's source is gated on
+# those cfgs. Wired up front to match the upstream cargo build exactly.
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+
+cargo_build_script(
+    name = "granian_build_script",
+    srcs = ["build.rs"],
+    edition = "2024",
+    deps = ["@crates_granian//:pyo3-build-config"],
+)
+
+rust_shared_library(
+    name = "granian_rs",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "_granian",
+    edition = "2024",
+    rustc_flags = select({
+        # pyo3 extension-module does not link libpython; the host interpreter
+        # resolves the symbols at load time.
+        "@platforms//os:macos": [
+            "-Clink-arg=-undefined",
+            "-Clink-arg=dynamic_lookup",
+        ],
+        "//conditions:default": [],
+    }),
+    deps = _GRANIAN_CRATES + [":granian_build_script"],
+)
+
+# Rename the shared library to the filename the Python package imports
+# (`from ._granian import ...`).
+genrule(
+    name = "granian_so",
+    srcs = [":granian_rs"],
+    outs = ["granian/_granian.so"],
+    cmd = "cp $< $@",
+)
+
+py_library(
+    name = "granian",
+    srcs = glob(["granian/**/*.py"]),
+    data = [":granian_so"],
+    imports = ["."],
+)
+
+# Spike success criterion: a tiny Bazel test that imports the locally built
+# extension and proves it is our build (2.7.5), not the PyPI wheel (2.7.2/2.7.3).
+py_test(
+    name = "import_smoke_test",
+    srcs = ["import_smoke_test.py"],
+    main = "import_smoke_test.py",
+    deps = [":granian"],
+)
